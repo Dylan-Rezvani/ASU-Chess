@@ -75,6 +75,151 @@ function getSeatInfo(seat) {
     return seats[seat];
 }
 
+function getActiveSeat(board, color) {
+    if (board === "A") {
+        return color === "white"
+            ? "boardAWhite"
+            : "boardABlack";
+    }
+
+    return color === "white"
+        ? "boardBWhite"
+        : "boardBBlack";
+}
+
+function getOpposingTeam(team) {
+    return team === "gold" ? "maroon" : "gold";
+}
+
+function broadcastClock(room) {
+    broadcastBughouse(room, {
+        type: "bughouseClock",
+        minutes: room.minutes,
+        remaining: room.remaining,
+        turns: room.turns,
+        started: room.started,
+        gameOver: room.gameOver,
+        serverTime: Date.now()
+    });
+}
+
+function updateClock(room) {
+    if (!room.started || room.gameOver) {
+        return;
+    }
+
+    const now = Date.now();
+    const elapsed = Math.max(0, now - room.lastClockUpdate);
+
+    room.lastClockUpdate = now;
+
+    const activeA = getActiveSeat("A", room.turns.A);
+    const activeB = getActiveSeat("B", room.turns.B);
+
+    room.remaining[activeA] = Math.max(
+        0,
+        room.remaining[activeA] - elapsed
+    );
+
+    room.remaining[activeB] = Math.max(
+        0,
+        room.remaining[activeB] - elapsed
+    );
+
+    const flaggedSeat = Object.keys(room.remaining).find(
+        seat => room.remaining[seat] <= 0
+    );
+
+    if (flaggedSeat) {
+        room.remaining[flaggedSeat] = 0;
+        room.gameOver = true;
+
+        const losingTeam = getSeatInfo(flaggedSeat).team;
+
+        broadcastBughouse(room, {
+            type: "bughouseGameOver",
+            reason: "timeout",
+            losingSeat: flaggedSeat,
+            losingTeam: losingTeam,
+            winningTeam: getOpposingTeam(losingTeam)
+        });
+    }
+}
+
+function startBughouse(room) {
+    if (room.started || room.gameOver) {
+        return;
+    }
+
+    const allConnected = Object.values(room.players).every(
+        player => player !== null
+    );
+
+    if (!allConnected) {
+        return;
+    }
+
+    room.started = true;
+    room.lastClockUpdate = Date.now();
+
+    broadcastBughouse(room, {
+        type: "bughouseReady",
+        minutes: room.minutes
+    });
+
+    broadcastClock(room);
+}
+
+function createBughouseRoom(ws, minutes) {
+    const code = getRoomCode();
+
+    const room = {
+        gameType: "bughouse",
+
+        players: {
+            boardAWhite: ws,
+            boardABlack: null,
+            boardBWhite: null,
+            boardBBlack: null
+        },
+
+        turns: {
+            A: "white",
+            B: "white"
+        },
+
+        minutes: minutes,
+
+        remaining: {
+            boardAWhite: minutes * 60 * 1000,
+            boardABlack: minutes * 60 * 1000,
+            boardBWhite: minutes * 60 * 1000,
+            boardBBlack: minutes * 60 * 1000
+        },
+
+        started: false,
+        gameOver: false,
+        lastClockUpdate: 0
+    };
+
+    rooms.set(code, room);
+
+    ws.roomCode = code;
+    ws.gameType = "bughouse";
+
+    const info = getSeatInfo("boardAWhite");
+
+    send(ws, {
+        type: "bughouseCreated",
+        roomCode: code,
+        seat: "boardAWhite",
+        board: info.board,
+        color: info.color,
+        team: info.team,
+        minutes: minutes
+    });
+}
+
 wss.on("connection", (ws) => {
 
     ws.roomCode = null;
@@ -167,40 +312,13 @@ wss.on("connection", (ws) => {
 
             if (data.type === "createBughouse") {
 
-                const code = getRoomCode();
+                const minutes = [3, 5, 10].includes(
+                    Number(data.minutes)
+                )
+                    ? Number(data.minutes)
+                    : 5;
 
-                const room = {
-                    gameType: "bughouse",
-
-                    players: {
-                        boardAWhite: ws,
-                        boardABlack: null,
-                        boardBWhite: null,
-                        boardBBlack: null
-                    },
-
-                    turns: {
-                        A: "white",
-                        B: "white"
-                    }
-                };
-
-                rooms.set(code, room);
-
-                ws.roomCode = code;
-                ws.gameType = "bughouse";
-
-                const info = getSeatInfo("boardAWhite");
-
-                send(ws, {
-                    type: "bughouseCreated",
-                    roomCode: code,
-                    seat: "boardAWhite",
-                    board: info.board,
-                    color: info.color,
-                    team: info.team
-                });
-
+                createBughouseRoom(ws, minutes);
                 return;
             }
 
@@ -217,6 +335,14 @@ wss.on("connection", (ws) => {
                     send(ws, {
                         type: "error",
                         message: "Bughouse room not found."
+                    });
+                    return;
+                }
+
+                if (room.started) {
+                    send(ws, {
+                        type: "error",
+                        message: "This Bughouse game has already started."
                     });
                     return;
                 }
@@ -252,7 +378,8 @@ wss.on("connection", (ws) => {
                     seat: seat,
                     board: info.board,
                     color: info.color,
-                    team: info.team
+                    team: info.team,
+                    minutes: room.minutes
                 });
 
                 broadcastBughouse(room, {
@@ -263,16 +390,7 @@ wss.on("connection", (ws) => {
                     team: info.team
                 }, ws);
 
-                const allConnected = Object.values(room.players).every(
-                    player => player !== null
-                );
-
-                if (allConnected) {
-                    broadcastBughouse(room, {
-                        type: "bughouseReady"
-                    });
-                }
-
+                startBughouse(room);
                 return;
             }
 
@@ -328,6 +446,26 @@ wss.on("connection", (ws) => {
             }
 
             // ==================================
+            // BUGHOUSE: CHECK CLOCK
+            // ==================================
+
+            if (room.gameType === "bughouse") {
+
+                updateClock(room);
+
+                if (room.gameOver) {
+                    broadcastClock(room);
+
+                    send(ws, {
+                        type: "error",
+                        message: "This Bughouse game is over."
+                    });
+
+                    return;
+                }
+            }
+
+            // ==================================
             // BUGHOUSE: NORMAL MOVE
             // ==================================
 
@@ -341,7 +479,6 @@ wss.on("connection", (ws) => {
                 if (!seat) return;
 
                 const info = getSeatInfo(seat);
-
                 const board = String(data.board || "").toUpperCase();
 
                 if (board !== info.board) {
@@ -387,12 +524,13 @@ wss.on("connection", (ws) => {
                     fromCol: data.fromCol,
                     toRow: data.toRow,
                     toCol: data.toCol,
-                    promotion: data.promotion || null
+                    promotion: data.promotion || ""
                 }, ws);
 
                 room.turns[board] =
                     info.color === "white" ? "black" : "white";
 
+                broadcastClock(room);
                 return;
             }
 
@@ -410,7 +548,6 @@ wss.on("connection", (ws) => {
                 if (!seat) return;
 
                 const info = getSeatInfo(seat);
-
                 const board = String(data.board || "").toUpperCase();
 
                 if (board !== info.board) {
@@ -461,29 +598,8 @@ wss.on("connection", (ws) => {
                 room.turns[board] =
                     info.color === "white" ? "black" : "white";
 
+                broadcastClock(room);
                 return;
-            }
-
-            // ==================================
-            // REGULAR CHESS: RESIGN / GAME OVER
-            // ==================================
-
-            if (
-                (data.type === "resign" || data.type === "gameOver")
-                && room.gameType === "chess"
-            ) {
-
-                const opponent =
-                    room.players[
-                        ws.color === "gold" ? "maroon" : "gold"
-                    ];
-
-                if (opponent) {
-                    send(opponent, {
-                        type: data.type,
-                        color: ws.color
-                    });
-                }
             }
 
         } catch (error) {
@@ -521,7 +637,6 @@ wss.on("connection", (ws) => {
             }
 
             rooms.delete(ws.roomCode);
-
             return;
         }
 
@@ -540,6 +655,28 @@ wss.on("connection", (ws) => {
         }
     });
 });
+
+// ==================================
+// SERVER CLOCK UPDATE
+// ==================================
+
+setInterval(() => {
+
+    for (const room of rooms.values()) {
+
+        if (room.gameType !== "bughouse" || !room.started) {
+            continue;
+        }
+
+        if (room.gameOver) {
+            continue;
+        }
+
+        updateClock(room);
+        broadcastClock(room);
+    }
+
+}, 250);
 
 const PORT = process.env.PORT || 3000;
 
