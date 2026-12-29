@@ -1,4 +1,3 @@
-
 const http = require("http");
 const WebSocket = require("ws");
 
@@ -240,23 +239,27 @@ wss.on("connection", (ws) => {
 
                 const code = getRoomCode();
 
+                // The creator can ask to play maroon. Gold still moves first.
+                const color =
+                    data.color === "maroon" ? "maroon" : "gold";
+
+                const players = { gold: null, maroon: null };
+                players[color] = ws;
+
                 rooms.set(code, {
                     gameType: "chess",
-                    players: {
-                        gold: ws,
-                        maroon: null
-                    },
+                    players: players,
                     turn: "gold"
                 });
 
                 ws.roomCode = code;
-                ws.color = "gold";
+                ws.color = color;
                 ws.gameType = "chess";
 
                 send(ws, {
                     type: "created",
                     roomCode: code,
-                    color: "gold"
+                    color: color
                 });
 
                 return;
@@ -279,7 +282,12 @@ wss.on("connection", (ws) => {
                     return;
                 }
 
-                if (room.players.maroon) {
+                // The joiner takes whichever color is still open.
+                const color = !room.players.gold ? "gold"
+                    : !room.players.maroon ? "maroon"
+                    : null;
+
+                if (!color) {
                     send(ws, {
                         type: "error",
                         message: "Room is full."
@@ -287,19 +295,19 @@ wss.on("connection", (ws) => {
                     return;
                 }
 
-                room.players.maroon = ws;
+                room.players[color] = ws;
 
                 ws.roomCode = code;
-                ws.color = "maroon";
+                ws.color = color;
                 ws.gameType = "chess";
 
                 send(ws, {
                     type: "joined",
                     roomCode: code,
-                    color: "maroon"
+                    color: color
                 });
 
-                send(room.players.gold, {
+                send(room.players[color === "gold" ? "maroon" : "gold"], {
                     type: "opponentJoined"
                 });
 
